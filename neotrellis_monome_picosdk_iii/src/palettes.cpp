@@ -6,14 +6,21 @@
  * con idéntico comportamiento para las 4 páginas de selección, más:
  *
  *   - Página 5: Editor RGB en tiempo real (inspirado en FREEPOET-GRID)
- *       Fila 0   : 16 niveles en vivo; pulsar columna = nivel a editar (parpadeo sutil)
- *       Filas 1-6: R+ / R- / G+ / G- / B+ / B- con auto-repeat (400 ms / 50 ms)
- *       Fila 7   : Guardar (x=0..4) / Restaurar fábrica (x=5..10) / Volver (x=11..15)
- *   - Guardar con selector visual de destino: al pulsar Guardar se salta a las
- *     páginas 1-4 con un indicador verde parpadeante en (0,0); al pulsar una
- *     fila de paleta se copia el buffer editado a ese slot, se selecciona,
- *     se graba todo el bloque en flash (CRC32) y se muestra un destello verde.
- *     El gesto de 3 teclas durante save_target_mode cancela sin sobrescribir.
+ *       Fila 1   : selector de nivel (C1 = nivel 0 apagado y no seleccionable,
+ *                  C2..C16 = niveles 1..15); el nivel elegido parpadea suave
+ *       Filas 2-7: C1..C16 = R+ / R- / G+ / G- / B+ / B-  (+ brillante 200,
+ *                  - tenue 60) con auto-repeat 400 ms / 50 ms que se detiene
+ *                  al soltar la tecla
+ *       Fila 8   : C1 PÁG (cambia de página, igual que en páginas 1-4) |
+ *                  C2-C6 GUARDAR | C7-C11 RESTAURAR fábrica | C12-C16 CANCELAR
+ *   - Guardar con selector visual de destino: al pulsar GUARDAR se salta a las
+ *     páginas 1-4 con (C1,F1) verde parpadeante y la fila de la paleta activa
+ *     en parpadeo suave; pulsar una fila de paleta copia el buffer a ese slot,
+ *     lo selecciona, graba el bloque en flash (CRC32) y muestra un destello
+ *     verde. C1 (filas 1-7) cancela; C1,F8 navega páginas.
+ *   - Todo el dibujado de la UI pasa por ui_px()/ui_flush(): sombra por celda
+ *     y volcado por chip 4x4 con setPixelColorLocal() + writePixelsBulk()
+ *     (1-2 transacciones I2C por chip que cambia; antes 1 por píxel).
  *   - Persistencia en un sector aislado de 4 KB al final de la flash
  *     (fuera del firmware y de littlefs), con magic + version + CRC32.
  */
@@ -38,11 +45,81 @@
 
 extern Adafruit_MultiTrellis trellis;   // definido en device.cpp
 extern uint8_t mode;                    // definido en neotrellis_monome.cpp
-// Cache de LEDs de device.cpp (sendLeds_iii). La UI de paletas pinta directo
-// sobre trellis (trellis.setPixelColor/show), saltandose local_leds[], asi que
-// al entrar/salir de la UI o cambiar de paleta hay que invalidar la cache para
-// que el siguiente repintado vuelque los 128 pixeles.
+// Chips 4x4 (definidos en device.cpp). El dibujado de la UI escribe en la RAM
+// local de cada chip (setPixelColorLocal, 0 I2C) y vuelca por chip con
+// writePixelsBulk() + show(): 1-2 transacciones I2C por chip en vez de una
+// por pixel.
+extern Adafruit_NeoTrellis trellis_array[NUM_ROWS / 4][NUM_COLS / 4];
+// Cache de LEDs de device.cpp (sendLeds_iii). La UI de paletas pinta por su
+// cuenta, saltandose local_leds[], asi que al entrar/salir de la UI o cambiar
+// de paleta hay que invalidar la cache para que el siguiente repintado vuelque
+// los 128 pixeles.
 extern "C" void device_led_cache_invalidate(void);
+
+// ===========================================================================
+// DIBUJADO EN BLOQUE DE LA UI (sombra + volcado por chip 4x4)
+// ---------------------------------------------------------------------------
+// Antes: cada vista (paginas 1-4, editor, preview, parpadeos, plasma) hacia
+// hasta 128 x trellis.setPixelColor() = 128 transacciones I2C (~330 us cada
+// una a 400 kHz = ~42 ms por cuadro).
+// Ahora: toda la UI pasa por ui_px(x, y, rgb):
+//   - ui_shadow[] recuerda el color que la UI cree tener en cada celda: si el
+//     color no cambia no se toca nada (coste 0 para celdas iguales),
+//   - las celdas que cambian se dejan en la RAM local de su chip
+//     (setPixelColorLocal) y se marca el chip 4x4 como sucio,
+//   - ui_flush() vuelca SOLO los chips sucios con writePixelsBulk() (8 px =
+//     26 B por transaccion, 2 por chip) + un show() por chip.
+// Un parpadeo de 1 celda cuesta 1 transaccion (~0.5 ms); un volcado completo
+// ~24 ms (antes ~42 ms y con 128 transacciones).
+// ===========================================================================
+#define UI_CHIPS_X (NUM_COLS / 4)
+#define UI_CHIPS_Y (NUM_ROWS / 4)
+
+// Pixeles por transaccion I2C al volcar un chip. 8 -> 26 B (2 transacciones
+// por chip; cabe de sobra en el buffer de 32 B del ATSAMD09 del NeoTrellis).
+// Subirlo a 16 (50 B, 1 transaccion) acelera el volcado completo pero excede
+// el buffer de 32 B del seesaw clasico: dejarlo en 8 salvo medicion positiva.
+#ifndef UI_CHIP_BULK_PX
+#define UI_CHIP_BULK_PX 8
+#endif
+
+static uint32_t ui_shadow[NUM_ROWS * NUM_COLS];
+static uint16_t ui_chip_mask = 0;
+
+static void ui_invalidate(void) {
+    for (int i = 0; i < NUM_ROWS * NUM_COLS; i++) ui_shadow[i] = 0xFFFFFFFFu;
+    ui_chip_mask = 0;
+}
+
+static uint32_t ui_dim_half(uint32_t c) {
+    return (c >> 1) & 0x007F7F7Fu;   // ~50% de brillo por canal
+}
+
+static void ui_px(int x, int y, uint32_t rgb) {
+    if (x < 0 || x >= NUM_COLS || y < 0 || y >= NUM_ROWS) return;
+    rgb &= 0x00FFFFFFu;
+    const int idx = y * NUM_COLS + x;
+    if (ui_shadow[idx] == rgb) return;
+    ui_shadow[idx] = rgb;
+    Adafruit_NeoTrellis *chip = &trellis_array[y / 4][x / 4];
+    chip->pixels.setPixelColorLocal((uint16_t)((y % 4) * 4 + (x % 4)), rgb);
+    ui_chip_mask |= (uint16_t)(1u << ((y / 4) * UI_CHIPS_X + (x / 4)));
+}
+
+static void ui_flush(void) {
+    if (!ui_chip_mask) return;
+    for (int cy = 0; cy < UI_CHIPS_Y; cy++) {
+        for (int cx = 0; cx < UI_CHIPS_X; cx++) {
+            if (!(ui_chip_mask & (uint16_t)(1u << (cy * UI_CHIPS_X + cx)))) continue;
+            Adafruit_NeoTrellis *chip = &trellis_array[cy][cx];
+            for (uint16_t px = 0; px < 16; px += UI_CHIP_BULK_PX) {
+                chip->pixels.writePixelsBulk(px, UI_CHIP_BULK_PX);
+            }
+            chip->pixels.show();
+        }
+    }
+    ui_chip_mask = 0;
+}
 
 // ===========================================================================
 // PALETAS DE FÁBRICA (const, nunca se modifican: son la referencia para
@@ -109,7 +186,7 @@ static const uint8_t allpalettes[25][3][16] = {
 static uint8_t active_palettes[PALETTES_COUNT][3][PALETTE_LEVELS];
 
 static uint8_t selected_palette = 11;
-static uint8_t current_page = 1;
+static uint8_t current_page = 0;   // 0..3 = paginas 1..4 de seleccion; 4 = editor
 
 static bool key_13_7 = false;
 static bool key_14_7 = false;
@@ -307,6 +384,7 @@ void palettes_init(void) {
         memcpy(active_palettes, allpalettes, sizeof(active_palettes));
         selected_palette = 11;  // THE HOLY GRAIL PALETTE
     }
+    ui_invalidate();   // la sombra de dibujo de la UI arranca vacia
 }
 
 static void palettes_schedule_save(uint32_t delay_ms) {
@@ -323,27 +401,34 @@ static void draw_palette_ui() {
         float row_scale = (8.0f - (float)y) / 8.0f;
         uint32_t gam_val = (uint32_t)(row_scale * (float)BRIGHTNESS + 0.5f);
         if (gam_val < 2) gam_val = 2;
-        trellis.setPixelColor(y * NUM_COLS, (gam_val << 16) | (gam_val << 8) | gam_val);
+        ui_px(0, y, (gam_val << 16) | (gam_val << 8) | gam_val);
     }
-    trellis.setPixelColor(7 * NUM_COLS, 0x444444);
+    ui_px(0, 7, 0x444444);
+
+    // Fila de la paleta activa: en modo "elegir slot destino" parpadea suave
+    // (atenuada a la mitad) para indicar donde caera el guardado si se pulsa
+    // otra fila / cual esta actualmente activa.
+    const bool blink_row = save_target_mode && ((int)selected_palette / 8 == (int)current_page);
+    const int blink_y = (int)selected_palette % 8;
 
     for(int y=0; y<8; y++){
         int pal_idx = y + (8 * current_page);
-        for(int x=1; x<NUM_COLS; x++){
-            if (pal_idx < 25) {
-                trellis.setPixelColor(y * NUM_COLS + x, palettes_level_color((uint8_t)pal_idx, (uint8_t)x));
-            } else {
-                trellis.setPixelColor(y * NUM_COLS + x, 0);
+        for(int x=1; x<NUM_COLS; x++) {
+            uint32_t color = 0;
+            if (pal_idx < PALETTES_COUNT) {
+                color = palettes_level_color((uint8_t)pal_idx, (uint8_t)x);
+                if (blink_row && y == blink_y && !editor_blink_on) color = ui_dim_half(color);
             }
+            ui_px(x, y, color);
         }
     }
 
     // Indicador de "eligiendo slot destino" tras pulsar Guardar:
     // (0,0) parpadea en verde (0,255,0) / apagado.
     if (save_target_mode) {
-        trellis.setPixelColor(0, editor_blink_on ? 0x00FF00 : 0x000000);
+        ui_px(0, 0, editor_blink_on ? 0x00FF00 : 0x000000);
     }
-    trellis.show();
+    ui_flush();
 }
 
 static uint32_t editor_level_color(uint8_t level) {
@@ -352,40 +437,49 @@ static uint32_t editor_level_color(uint8_t level) {
            (uint32_t)editor_buf[2][level];
 }
 
+// Color visible del nivel en edicion (color pleno / atenuado a la mitad segun
+// el parpadeo suave del selector de nivel).
+static uint32_t editor_level_shown(void) {
+    uint32_t c = editor_level_color(editor_level);
+    return editor_blink_on ? c : ui_dim_half(c);
+}
+
 static void draw_editor_ui() {
-    // Fila 0: los 16 niveles del buffer de edición en vivo.
-    // El nivel seleccionado parpadea sutilmente (atenuado a la mitad).
-    for (int x = 0; x < PALETTE_LEVELS && x < NUM_COLS; x++) {
-        uint32_t color = editor_level_color((uint8_t)x);
-        if ((uint8_t)x == editor_level && !editor_blink_on) {
-            color = ((color >> 1) & 0x007F7F7Fu);  // ~50% de brillo
+    // Fila 0: niveles 0..15 del buffer de edicion en vivo (columna = nivel).
+    // El nivel 0 es siempre apagado (negro fijo) y no es seleccionable.
+    // El nivel seleccionado parpadea suavemente (pleno / atenuado a la mitad).
+    for (int x = 0; x < NUM_COLS; x++) {
+        uint32_t color = 0;
+        if (x >= 1 && x < PALETTE_LEVELS) {
+            color = editor_level_color((uint8_t)x);
+            if ((uint8_t)x == editor_level && !editor_blink_on) color = ui_dim_half(color);
         }
-        trellis.setPixelColor(x, color);
+        ui_px(x, 0, color);
     }
 
     // Filas 1-6: R+ / R- / G+ / G- / B+ / B-
-    // El color de cada fila muestra el valor del canal del nivel en edición.
-    const uint8_t rv = editor_buf[0][editor_level];
-    const uint8_t gv = editor_buf[1][editor_level];
-    const uint8_t bv = editor_buf[2][editor_level];
-    for (int x = 0; x < NUM_COLS; x++) {
-        trellis.setPixelColor(1 * NUM_COLS + x, ((uint32_t)rv << 16));           // R+
-        trellis.setPixelColor(2 * NUM_COLS + x, ((uint32_t)rv << 16));           // R-
-        trellis.setPixelColor(3 * NUM_COLS + x, ((uint32_t)gv << 8));            // G+
-        trellis.setPixelColor(4 * NUM_COLS + x, ((uint32_t)gv << 8));            // G-
-        trellis.setPixelColor(5 * NUM_COLS + x, (uint32_t)bv);                   // B+
-        trellis.setPixelColor(6 * NUM_COLS + x, (uint32_t)bv);                   // B-
+    // Brillantes (200) para "+" y tenues (60) para "-" (patron FREEPOET-GRID)
+    // para distinguirlas de un vistazo.
+    static const uint32_t row_colors[6] = {
+        0xC80000u, 0x3C0000u,   // R+ (200,0,0) / R- (60,0,0)
+        0x00C800u, 0x003C00u,   // G+ / G-
+        0x0000C8u, 0x00003Cu    // B+ / B-
+    };
+    for (int y = 1; y <= 6; y++) {
+        for (int x = 0; x < NUM_COLS; x++) ui_px(x, y, row_colors[y - 1]);
     }
 
-    // Fila 7: Guardar (x=0..4) / Restaurar fábrica (x=5..10) / Volver (x=11..15)
+    // Fila 7 (fila 8): C1 PAG | C2-C6 GUARDAR | C7-C11 RESTAURAR | C12-C16 CANCELAR
+    // (C1 es el cambio de pagina en TODAS las paginas: nunca se pisa)
     for (int x = 0; x < NUM_COLS; x++) {
         uint32_t color;
-        if (x <= 4)        color = 0x808080;  // Guardar (blanco)
-        else if (x <= 10)  color = 0x2020C0;  // Restaurar fábrica (azul)
-        else               color = 0x101010;  // Volver (gris muy tenue)
-        trellis.setPixelColor(7 * NUM_COLS + x, color);
+        if (x == 0)       color = 0x444444u;  // PAG (gris igual que paginas 1-4)
+        else if (x <= 5)  color = 0xFFFFFFu;  // GUARDAR (blanco)
+        else if (x <= 10) color = 0x2040FFu;  // RESTAURAR fabbrica (azul)
+        else              color = 0x800000u;  // CANCELAR (rojo tenue)
+        ui_px(x, 7, color);
     }
-    trellis.show();
+    ui_flush();
 }
 
 static void start_palette_preview() {
@@ -396,17 +490,20 @@ static void start_palette_preview() {
     for(int i=0; i<NUM_ROWS; i++){
         for(int j=0; j<NUM_COLS; j++){
             uint8_t val = j % 16;
-            trellis.setPixelColor(i * NUM_COLS + j, palettes_level_color(selected_palette, val));
+            ui_px(j, i, palettes_level_color(selected_palette, val));
         }
     }
-    trellis.show();
+    ui_flush();
 }
 
-static void editor_enter() {
+// Entra en la pagina 5 (editor RGB). `return_page` es la pagina de seleccion
+// (0..3) desde la que se llego, capturada ANTES de cambiar a la pagina 5.
+static void editor_enter(uint8_t return_page) {
     // Buffer temporal inicializado desde la paleta activa
     memcpy(editor_buf, active_palettes[selected_palette], sizeof(editor_buf));
-    if (editor_level >= PALETTE_LEVELS) editor_level = 1;
-    editor_return_page = current_page;  // página de selección desde la que se entró
+    if (editor_level == 0 || editor_level >= PALETTE_LEVELS) editor_level = 1;
+    editor_return_page = return_page;
+    repeat_row = -1;
     draw_editor_ui();
 }
 
@@ -425,16 +522,32 @@ static void editor_apply_step(uint8_t row) {
     draw_editor_ui();
 }
 
+// Cambio de pagina comun a la seleccion (1..4) y al editor (5):
+//   1 -> 2 -> 3 -> 4 -> 5 -> 1
+// Al entrar en la pagina 5 se captura la pagina de ORIGEN (prev) antes de
+// cambiar, para que Guardar/Cancelar vuelvan a la pagina correcta.
+static void palette_next_page(void) {
+    uint8_t prev = current_page;
+    repeat_row = -1;
+    current_page = (uint8_t)((current_page + 1) % (PALETTE_PAGES_SELECT + 1));
+    if (current_page == PALETTE_PAGE_EDITOR) {
+        editor_enter(prev);   // captura editor_return_page = prev
+    } else {
+        draw_palette_ui();
+    }
+}
+
 static void handle_editor_key(uint8_t x, uint8_t y, uint8_t z) {
     if (z == 0) {
-        // Soltar el control con auto-repeat
+        // Soltar el control con auto-repeat: parar la repeticion
         if ((int8_t)y == repeat_row) repeat_row = -1;
         return;
     }
 
     if (y == 0) {
-        // Fila 0: seleccionar el nivel a editar (parpadeo sutil)
-        if (x < PALETTE_LEVELS) {
+        // Fila 0: selector de nivel. C1 = nivel 0 (siempre apagado, no
+        // seleccionable); C2..C16 = niveles 1..15.
+        if (x >= 1 && x < PALETTE_LEVELS) {
             editor_level = x;
             draw_editor_ui();
         }
@@ -443,7 +556,8 @@ static void handle_editor_key(uint8_t x, uint8_t y, uint8_t z) {
 
     if (y >= 1 && y <= 6) {
         // Filas 1-6: R+ / R- / G+ / G- / B+ / B-
-        // Paso inmediato + auto-repeat al mantener (400 ms / 50 ms en task)
+        // Paso inmediato + auto-repeat al mantener (400 ms / 50 ms en task).
+        // El repeat se para al soltar (z == 0) o al cambiar de pagina.
         repeat_row = (int8_t)y;
         uint32_t now = to_ms_since_boot(get_absolute_time());
         repeat_press_start = now;
@@ -453,19 +567,28 @@ static void handle_editor_key(uint8_t x, uint8_t y, uint8_t z) {
     }
 
     if (y == 7) {
-        if (x <= 4) {
-            // GUARDAR: no sobrescribe nada todavía; saltar a las páginas 1-4
-            // con el indicador verde parpadeante para elegir el slot destino.
+        if (x == 0) {
+            // PAG (C1, F8): cicla a la pagina siguiente (1->2->3->4->5->1).
+            // key_0_7_held a false para no dejar armado el plasma al volver.
+            key_0_7_held = false;
+            palette_next_page();
+        } else if (x <= 5) {
+            // GUARDAR (C2..C6, F8): salta a las paginas 1-4 a elegir el slot
+            // destino (indicador verde en (0,0) + parpadeo de la fila activa).
+            repeat_row = -1;
             save_target_mode = true;
             current_page = editor_return_page % PALETTE_PAGES_SELECT;
             draw_palette_ui();
         } else if (x <= 10) {
-            // RESTAURAR: valores de fábrica de la paleta activa (solo el buffer
-            // de edición; se graba en flash al pulsar Guardar y elegir slot)
+            // RESTAURAR (C7..C11, F8): valores de fabrica de la paleta activa
+            // (solo el buffer de edicion; se graba en flash al pulsar Guardar)
             memcpy(editor_buf, allpalettes[selected_palette], sizeof(editor_buf));
             draw_editor_ui();
         } else {
-            // VOLVER a la selección de paletas
+            // CANCELAR (C12..C16, F8): descarta el buffer y vuelve a la pagina
+            // de seleccion desde la que se entro (puede quedar en 5: tambien
+            // se descarta al reentrar porque se recarga de la paleta activa)
+            repeat_row = -1;
             current_page = editor_return_page % PALETTE_PAGES_SELECT;
             draw_palette_ui();
         }
@@ -497,13 +620,6 @@ bool palettes_process_key(uint8_t x, uint8_t y, uint8_t z) {
     // --- MODO ELEGIR SLOT DESTINO (tras pulsar Guardar en el editor) ---
     if (save_target_mode) {
         if (z == 1) {
-            // El gesto de 3 teclas cancela el guardado sin sobrescribir nada
-            if (key_13_7 && key_14_7 && key_15_7) {
-                save_target_mode = false;
-                current_page = PALETTE_PAGE_EDITOR;
-                draw_editor_ui();
-                return true;
-            }
             if (x == 0 && y < 7) {
                 // Columna 0 (filas 0-6): cancelar y volver al editor
                 save_target_mode = false;
@@ -516,7 +632,7 @@ bool palettes_process_key(uint8_t x, uint8_t y, uint8_t z) {
             } else if (x > 0) {
                 // Pulsar una fila de paleta = guardar aquí
                 int slot = y + (8 * current_page);
-                if (slot < 25) {
+                if (slot < PALETTES_COUNT) {
                     // Copiar la paleta editada al slot, seleccionarla y grabar
                     memcpy(active_palettes[slot], editor_buf, sizeof(editor_buf));
                     selected_palette = (uint8_t)slot;
@@ -528,10 +644,8 @@ bool palettes_process_key(uint8_t x, uint8_t y, uint8_t z) {
                     save_flash_active = true;
                     save_flash_start = to_ms_since_boot(get_absolute_time());
                     save_flash_row = y;
-                    for (int i = 0; i < NUM_COLS; i++) {
-                        trellis.setPixelColor(y * NUM_COLS + i, 0x00FF00);
-                    }
-                    trellis.show();
+                    for (int i = 0; i < NUM_COLS; i++) ui_px(i, (int)y, 0x00FF00);
+                    ui_flush();
                 }
             }
         }
@@ -541,6 +655,9 @@ bool palettes_process_key(uint8_t x, uint8_t y, uint8_t z) {
     // GESTO DE ENTRADA A LA UI: (13,7)+(14,7)+(15,7) simultáneas
     if (key_13_7 && key_14_7 && key_15_7 && !palette_ui_active && !palette_preview_active) {
         palette_ui_active = true;
+        // Los LEDs pueden venir de sendLeds_iii() o del script: la sombra de la
+        // UI ya no es fiable y hay que reenviar el primer cuadro completo.
+        ui_invalidate();
         device_led_cache_invalidate();
         if (current_page == PALETTE_PAGE_EDITOR) draw_editor_ui();
         else draw_palette_ui();
@@ -549,22 +666,22 @@ bool palettes_process_key(uint8_t x, uint8_t y, uint8_t z) {
 
     // --- UI ACTIVA (selección páginas 1-4 / editor página 5) ---
     if (palette_ui_active) {
-        if (z == 1) {
-            if (current_page == PALETTE_PAGE_EDITOR) {
-                handle_editor_key(x, y, z);
-            } else if (x == 0) {
+        if (current_page == PALETTE_PAGE_EDITOR) {
+            // El editor recibe también z == 0 (soltar): con eso el auto-repeat
+            // de R+/-, G+/-, B+/- se detiene al levantar el dedo.
+            handle_editor_key(x, y, z);
+        } else if (z == 1) {
+            if (x == 0) {
                 if (y < 7) {
                     set_dynamic_gamma(y);
                     draw_palette_ui();
                 } else if (y == 7) {
                     // Cambio de página: 1..4 selección + 5 editor
-                    current_page = (current_page + 1) % (PALETTE_PAGES_SELECT + 1);
-                    if (current_page == PALETTE_PAGE_EDITOR) editor_enter();
-                    else draw_palette_ui();
+                    palette_next_page();
                 }
             } else {
                 int chosen = y + (8 * current_page);
-                if (chosen < 25) {
+                if (chosen < PALETTES_COUNT) {
                     selected_palette = (uint8_t)chosen;
                     device_led_cache_invalidate();
 
@@ -611,6 +728,7 @@ palettes_task_event_t palettes_task(void) {
     if (palette_preview_active && now - palette_preview_start >= 1000) {
         palette_preview_active = false;
         device_led_cache_invalidate();
+        ui_invalidate();   // el repintado del script/host reescribira los chips
         return (mode == 0) ? PALETTES_TASK_REPAINT_III : PALETTES_TASK_REPAINT_MONOME;
     }
 
@@ -619,15 +737,13 @@ palettes_task_event_t palettes_task(void) {
         last_blink_toggle = now;
         editor_blink_on = !editor_blink_on;
         if (save_target_mode) {
-            // (0,0) en verde (0,255,0) / apagado
-            trellis.setPixelColor(0, editor_blink_on ? 0x00FF00 : 0x000000);
-            trellis.show();
+            // (0,0) en verde (0,255,0) / apagado + fila de la paleta activa en
+            // parpadeo suave (draw_palette_ui solo reenvia lo que cambia)
+            draw_palette_ui();
         } else if (palette_ui_active && current_page == PALETTE_PAGE_EDITOR) {
             // Nivel en edición: parpadeo sutil (color pleno / color atenuado)
-            uint32_t color = editor_level_color(editor_level);
-            if (!editor_blink_on) color = ((color >> 1) & 0x007F7F7Fu);
-            trellis.setPixelColor(editor_level, color);
-            trellis.show();
+            ui_px((int)editor_level, 0, editor_level_shown());
+            ui_flush();
         }
     }
 
@@ -647,19 +763,24 @@ palettes_task_event_t palettes_task(void) {
         palettes_write_flash();
     }
 
-    // 6. MODULACIÓN DE PLASMA EN TIEMPO REAL (~60 fps target limit)
+    // 6. MODULACIÓN DE PLASMA EN TIEMPO REAL (60 fps target)
     if (plasma_preview_active && now - last_plasma_update >= 16) {
         last_plasma_update = now;
         float t = (float)now * 0.0005f; // Factor de tiempo ultra-fluido
+        // Los 16 colores del cuadro se calculan una sola vez (antes: 128
+        // llamadas con flotantes dentro del bucle de pixeles).
+        uint32_t cols[PALETTE_LEVELS];
+        for (uint8_t v = 0; v < PALETTE_LEVELS; v++)
+            cols[v] = palettes_level_color(selected_palette, v);
         for(int y=0; y<NUM_ROWS; y++) {
             for(int x=0; x<NUM_COLS; x++) {
                 // Traducción FPU de C++: func[1] del Lua Original
                 float val_f = 16.0f * (sinf((float)x / 3.0f + t * 1.0f) + cosf((float)y / 5.0f + t * 1.1f));
                 int val = abs((int)val_f) % 16;
-                trellis.setPixelColor(y * NUM_COLS + x, palettes_level_color(selected_palette, (uint8_t)val));
+                ui_px(x, y, cols[val]);
             }
         }
-        trellis.show();
+        ui_flush();
     }
 
     return PALETTES_TASK_NONE;
