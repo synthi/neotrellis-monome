@@ -8,9 +8,10 @@
  *   - Página 5: Editor RGB en tiempo real (inspirado en FREEPOET-GRID)
  *       Fila 1   : selector de nivel (C1 = nivel 0 apagado y no seleccionable,
  *                  C2..C16 = niveles 1..15); el nivel elegido parpadea suave
- *       Filas 2-7: C1..C16 = R+ / R- / G+ / G- / B+ / B-  (+ brillante 200,
- *                  - tenue 60) con auto-repeat 400 ms / 50 ms que se detiene
- *                  al soltar la tecla
+ *       Filas 2-7: C1 = control MAESTRO del canal sobre los 15 niveles de la
+ *                  paleta (matiz blanco); C2..C16 = +/- del nivel elegido.
+ *                  + / - atenuados (100 / 26) y auto-repeat 400 ms / 50 ms
+ *                  que se detiene al soltar la tecla
  *       Fila 8   : C1 PÁG (cambia de página, igual que en páginas 1-4) |
  *                  C2-C7 GUARDAR | C8-C12 RESTAURAR fábrica | C13-C16 CANCELAR
  *   - Páginas 1-4: muestran las 25 paletas reales (active_palettes, cargadas
@@ -224,6 +225,8 @@ static int8_t   save_flash_phase = -1;          // 0 rojo, 1 negro, 2 rojo, 3 ne
 
 // --- Auto-repeat de R+/-, G+/-, B+/- ---
 static int8_t   repeat_row = -1;                // fila 1..6 mantenida (-1 = ninguna)
+static int8_t   repeat_col = -1;                // columna mantenida (0 = C1 maestro)
+static bool     repeat_master = false;          // true si la tecla mantenida es C1
 static uint32_t repeat_press_start = 0;
 static uint32_t repeat_last_step = 0;
 #define REPEAT_DELAY_MS 400
@@ -467,15 +470,24 @@ static void draw_editor_ui() {
     }
 
     // Filas 1-6: R+ / R- / G+ / G- / B+ / B-
-    // Brillantes (200) para "+" y tenues (60) para "-" (patron FREEPOET-GRID)
-    // para distinguirlas de un vistazo.
+    //   C2..C16: ajuste del NIVEL seleccionado en F1 (+ = 100, - = 26)
+    //   C1     : control MAESTRO de toda la paleta (+/- en los 15 niveles),
+    //            mismo canal con un matiz blanco para distinguirlo a simple vista
+    // Colores atenuados a proposito para no deslumbrar y dejar leer bien los
+    // colores reales de los niveles en la fila 1.
     static const uint32_t row_colors[6] = {
-        0xC80000u, 0x3C0000u,   // R+ (200,0,0) / R- (60,0,0)
-        0x00C800u, 0x003C00u,   // G+ / G-
-        0x0000C8u, 0x00003Cu    // B+ / B-
+        0x640000u, 0x1A0000u,   // R+ (100,0,0) / R- (26,0,0)
+        0x006400u, 0x001A00u,   // G+ / G-
+        0x000064u, 0x00001Au    // B+ / B-
+    };
+    static const uint32_t master_colors[6] = {
+        0x822828u, 0x2D0E0Eu,   // R+ maestro (130,40,40) / R- maestro (45,14,14)
+        0x288228u, 0x0E2D0Eu,   // G+ / G- maestro
+        0x282882u, 0x0E0E2Du    // B+ / B- maestro
     };
     for (int y = 1; y <= 6; y++) {
-        for (int x = 0; x < NUM_COLS; x++) ui_px(x, y, row_colors[y - 1]);
+        for (int x = 0; x < NUM_COLS; x++)
+            ui_px(x, y, (x == 0) ? master_colors[y - 1] : row_colors[y - 1]);
     }
 
     // Fila 7 (fila 8): C1 PAG | C2-C6 GUARDAR | C7-C11 RESTAURAR | C12-C16 CANCELAR
@@ -520,14 +532,26 @@ static void editor_enter(uint8_t return_page) {
 // MANEJO DE TECLAS DE LA UI
 // ===========================================================================
 
-// Fila del control -> canal (0=R,1=G,2=B) y dirección (+1/-1)
-static void editor_apply_step(uint8_t row) {
+// Aplica un paso (+/-1) del canal correspondiente a la fila:
+//   master == false -> solo el nivel seleccionado (C2..C16)
+//   master == true  -> TODOS los niveles 1..15 de la paleta (C1), con clamp
+//                      individual 0..255 en cada nivel (el nivel 0 no se toca)
+static void editor_apply_step(uint8_t row, bool master) {
     int ch  = (row - 1) / 2;
     int dir = ((row - 1) % 2 == 0) ? 1 : -1;
-    int v   = (int)editor_buf[ch][editor_level] + dir;
-    if (v < 0) v = 0;
-    if (v > 255) v = 255;
-    editor_buf[ch][editor_level] = (uint8_t)v;
+    if (master) {
+        for (int lv = 1; lv < PALETTE_LEVELS; lv++) {
+            int v = (int)editor_buf[ch][lv] + dir;
+            if (v < 0) v = 0;
+            if (v > 255) v = 255;
+            editor_buf[ch][lv] = (uint8_t)v;
+        }
+    } else {
+        int v = (int)editor_buf[ch][editor_level] + dir;
+        if (v < 0) v = 0;
+        if (v > 255) v = 255;
+        editor_buf[ch][editor_level] = (uint8_t)v;
+    }
     draw_editor_ui();
 }
 
@@ -549,7 +573,8 @@ static void palette_next_page(void) {
 static void handle_editor_key(uint8_t x, uint8_t y, uint8_t z) {
     if (z == 0) {
         // Soltar el control con auto-repeat: parar la repeticion
-        if ((int8_t)y == repeat_row) repeat_row = -1;
+        if ((int8_t)y == repeat_row && ((int8_t)x == repeat_col || repeat_col < 0))
+            repeat_row = -1;
         return;
     }
 
@@ -565,13 +590,17 @@ static void handle_editor_key(uint8_t x, uint8_t y, uint8_t z) {
 
     if (y >= 1 && y <= 6) {
         // Filas 1-6: R+ / R- / G+ / G- / B+ / B-
+        //   C1 (x == 0)     : control MAESTRO (todos los niveles 1..15)
+        //   C2..C16 (x > 0) : solo el nivel seleccionado en F1
         // Paso inmediato + auto-repeat al mantener (400 ms / 50 ms en task).
         // El repeat se para al soltar (z == 0) o al cambiar de pagina.
         repeat_row = (int8_t)y;
+        repeat_col = (int8_t)x;
+        repeat_master = (x == 0);
         uint32_t now = to_ms_since_boot(get_absolute_time());
         repeat_press_start = now;
         repeat_last_step = now;
-        editor_apply_step(y);
+        editor_apply_step(y, repeat_master);
         return;
     }
 
@@ -784,7 +813,7 @@ palettes_task_event_t palettes_task(void) {
         if (now - repeat_press_start >= REPEAT_DELAY_MS &&
             now - repeat_last_step  >= REPEAT_RATE_MS) {
             repeat_last_step = now;
-            editor_apply_step((uint8_t)repeat_row);
+            editor_apply_step((uint8_t)repeat_row, repeat_master);
         }
     }
 

@@ -33,12 +33,12 @@ F8  (C1,F8) = CAMBIO DE PÁGINA        paleta  8
 ```
           C1     C2     C3     C4     C5     C6 ... C16
 F1     [ nv0 ] [ nv1 ] [ nv2 ] [ nv3 ] [ nv4 ]      [ nv15]   selector de nivel
-F2     [  R+  ] ×16  color (200,0,0)   brillante
-F3     [  R-  ] ×16  color ( 60,0,0)   tenue
-F4     [  G+  ] ×16  color (0,200,0)
-F5     [  G-  ] ×16  color (0, 60,0)
-F6     [  B+  ] ×16  color (0,0,200)
-F7     [  B-  ] ×16  color (0,0, 60)
+F2     [ R+m ] [  R+  ] ×15  individual (100,0,0)   C1 = maestro (130,40,40)
+F3     [ R-m ] [  R-  ] ×15  individual ( 26,0,0)   C1 = maestro ( 45,14,14)
+F4     [ G+m ] [  G+  ] ×15  individual (0,100,0)   C1 = maestro ( 40,130,40)
+F5     [ G-m ] [  G-  ] ×15  individual (0, 26,0)   C1 = maestro ( 14, 45,14)
+F6     [ B+m ] [  B+  ] ×15  individual (0,0,100)   C1 = maestro ( 40,40,130)
+F7     [ B-m ] [  B-  ] ×15  individual (0,0, 26)   C1 = maestro ( 14,14, 45)
 F8     [PÁG ] [GUARDAR x6 ] [RESTAURAR x5 ] [CANCELAR x4 ]
           C1    C2..C7        C8..C12          C13..C16
 ```
@@ -47,12 +47,18 @@ F8     [PÁG ] [GUARDAR x6 ] [RESTAURAR x5 ] [CANCELAR x4 ]
   1..15). Muestra el color del **buffer de edición** (no el coloreado por
   gamma). El nivel seleccionado parpadea suave (pleno / mitad). El
   **nivel 0 es siempre apagado** (negro fijo) y **no es seleccionable**.
-- **Filas 2–7**: R+ / R− / G+ / G− / B+ / B−. Cualquier tecla de la fila
-  suma ±1 al canal del nivel seleccionado. `+` en color brillante (200) y
-  `−` en tenue (60) para distinguirlas de un vistazo. Auto-repeat: paso
-  inmediato al pulsar, luego **400 ms de espera y repetición cada 50 ms**
-  mientras se mantiene; **se detiene al soltar** (se procesa `z == 0`) y al
-  cambiar de página / guardar.
+- **Filas 2–7**: R+ / R− / G+ / G− / B+ / B− con dos zonas:
+  - **C2..C16 (individual)**: suma ±1 al canal del **nivel seleccionado** en
+    F1. Colores atenuados (`+` = 100, `−` = 26) para no deslumbrar y dejar
+    leer bien los colores reales de los 15 niveles en la fila 1.
+  - **C1 (maestro)**: aplica ±1 al canal en **todos los niveles 1..15 de la
+    paleta a la vez** (clamp 0..255 en cada nivel; el nivel 0 nunca se toca).
+    Mismo canal con un matiz blanco para distinguirla de un vistazo: `+` en
+    (130,40,40) / (40,130,40) / (40,40,130) y `−` en (45,14,14) / (14,45,14)
+    / (14,14,45).
+  - Auto-repeat en ambas zonas: paso inmediato al pulsar, luego **400 ms de
+    espera y repetición cada 50 ms** mientras se mantiene; **se detiene al
+    soltar** (se procesa `z == 0`) y al cambiar de página / guardar.
 - **Fila 8** (4 botones, sin duplicados ni conceptos de «slot»):
   - **C1 PÁG** (gris `0x444444`): cicla `1 → 2 → 3 → 4 → 5 → 1` (igual que en
     las páginas 1–4: nunca se pisa). Limpia `repeat_row` y `key_0_7_held`.
@@ -127,7 +133,26 @@ hardware.
 
 ## Cambios y arreglos
 
-### Iteración actual (guardado directo + doble parpadeo rojo)
+### Iteración actual (control maestro C1 + brillos atenuados)
+
+- **C1 (columnas 1, filas 2–7) = control maestro**: aplica el ±1 del canal
+  a **todos los niveles 1..15** de la paleta activa (clamp 0..255 por nivel,
+  nivel 0 intacto), con auto-repeat igual que las individuales. `C2..C16`
+  siguen tocando solo el nivel seleccionado en F1.
+- **Diferenciación visual de C1**: mismo canal con matiz blanco —
+  `+` (130,40,40)/(40,130,40)/(40,40,130), `−` (45,14,14)/(14,45,14)/(14,14,45).
+- **Brillo de los botones RGB a la mitad**: individuales `+` 200 → **100** y
+  `−` 60 → **26**, para no deslumbrar y dejar leer los colores reales de los
+  15 niveles de la fila 1.
+- `repeat_col` guarda la columna pulsada (C1 vs C2..C16) para que el
+  auto-repeat repita en la zona correcta y se detenga solo al soltar esa
+  misma tecla (`repeat_master`).
+- Tests host: **151 comprobaciones, 0 fallos** (sección 16 nueva: C1 F2/F4/F6
+  suben 1 en los 15 niveles a la vez, C1 F3 deshace, C2 solo el nivel
+  seleccionado, nivel 0 intacto en flash tras guardar, y los 12 colores
+  nuevos de las filas 2–7).
+
+### Iteración anterior (guardado directo + doble parpadeo rojo)
 
 - **Sin «slots» en la Página 5**: se eliminó el concepto de slot dentro del
   editor. Sus 4 botones de la fila 8 son PÁG (C1) / GUARDAR (C2–C7,
