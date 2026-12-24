@@ -65,6 +65,7 @@ add_custom_target(embedded_resources DEPENDS ${CMAKE_SOURCE_DIR}/src/iii/lua/lib
 add_executable(neotrellis-iii
     src/neotrellis_monome.cpp
     src/device.cpp
+    src/palettes.cpp
     src/MonomeSerialDevice.cpp
     src/debug.cpp
     src/Adafruit_seesaw/Adafruit_NeoTrellis.cpp
@@ -99,16 +100,13 @@ target_compile_definitions(neotrellis-iii PRIVATE
     LUA_USE_C89
     USE_TINYUSB=1
     BOARDTYPE=1   # must be number - options are:  1=PICO, 2=KB2040QT, 3=DINKII, 4=FEATHER2040QT
-    GRIDCOUNT=3   # must be number - options are:  1=4X4, 2=8x8, 3=16x8, 4=16x16 
+    GRIDCOUNT=3   # must be number - options are:  1=4X4, 2=8x8, 3=16x8, 4=16x16
+    # Reserve the last 4 KB of flash for the editable palette block
+    # (src/palettes.cpp) so littlefs never grows over it.
+    III_FLASH_END_RESERVE=4096
 )
 
 # ====================================================================================
-
-# # Force-include the Lua 5.4↔5.5 compatibility shim for iii's vm.c only.
-# # vm.c calls lua_newstate(f,ud,seed) and luaL_makeseed(L) which are Lua 5.5 APIs.
-# set_source_files_properties(src/iii/vm.c PROPERTIES
-#     COMPILE_OPTIONS "-include;${CMAKE_CURRENT_SOURCE_DIR}/src/iii_lua_compat.h"
-# )
 
 # vm.c uses lua_pushinteger/lua_tointeger but is compiled with LUA_USE_C89,
 # which makes lua_Integer = long (32-bit). The Lua library is compiled without
