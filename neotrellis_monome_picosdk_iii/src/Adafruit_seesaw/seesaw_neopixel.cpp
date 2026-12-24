@@ -297,3 +297,83 @@ void seesaw_NeoPixel::clear() {
 }
 
 void seesaw_NeoPixel::setBrightness(uint8_t b) { brightness = b; }
+
+// ===========================================================================
+// Bulk LED writes (NeoTrellis iii2grid fast path)
+// ---------------------------------------------------------------------------
+// El setPixelColor() clasico manda UNA transaccion I2C por pixel (~330 us en
+// un bus a 400 kHz): 128 pixeles = ~42 ms por cuadro. Estas funciones separan
+// "calcular el buffer" de "volcarlo al bus" para poder escribir un chip 4x4
+// entero en 1-2 transacciones:
+//   setPixelColorLocal() -> solo RAM local (0 I2C)
+//   writePixelsBulk()    -> 1 transaccion (2 B de offset + 3 B/pixel)
+// Buffer de 32 B: 2 de offset + hasta 10 pixeles RGB = 7 pixeles? -> 8 pixeles
+// = 26 B, comodo para el buffer I2C del ATSAMD09 del NeoTrellis.
+// ===========================================================================
+
+#define SEESAW_NEOPIXEL_BULK_BUF 32
+
+void seesaw_NeoPixel::setPixelColorLocal(uint16_t n, uint8_t r, uint8_t g,
+                                         uint8_t b) {
+  if (n >= numLEDs)
+    return;
+  if (brightness) { // See notes in setBrightness()
+    r = (r * brightness) >> 8;
+    g = (g * brightness) >> 8;
+    b = (b * brightness) >> 8;
+  }
+  uint8_t *p;
+  if (wOffset == rOffset) { // RGB strip: 3 bytes per pixel
+    p = &pixels[n * 3];
+  } else { // WRGB strip: 4 bytes per pixel
+    p = &pixels[n * 4];
+    p[wOffset] = 0; // Only R,G,B passed -- set W to 0
+  }
+  p[rOffset] = r;
+  p[gOffset] = g;
+  p[bOffset] = b;
+}
+
+void seesaw_NeoPixel::setPixelColorLocal(uint16_t n, uint32_t c) {
+  if (n >= numLEDs)
+    return;
+  uint8_t *p, r = (uint8_t)(c >> 16), g = (uint8_t)(c >> 8), b = (uint8_t)c;
+  if (brightness) {
+    r = (r * brightness) >> 8;
+    g = (g * brightness) >> 8;
+    b = (b * brightness) >> 8;
+  }
+  if (wOffset == rOffset) {
+    p = &pixels[n * 3];
+  } else {
+    p = &pixels[n * 4];
+    uint8_t w = (uint8_t)(c >> 24);
+    p[wOffset] = brightness ? ((w * brightness) >> 8) : w;
+  }
+  p[rOffset] = r;
+  p[gOffset] = g;
+  p[bOffset] = b;
+}
+
+bool seesaw_NeoPixel::writePixelsBulk(uint16_t first, uint16_t count) {
+  if (!pixels || numLEDs == 0)
+    return false;
+  const uint8_t len = (wOffset == rOffset) ? 3 : 4; // bytes per pixel
+  if (first >= numLEDs)
+    return false;
+  if ((uint32_t)first + count > numLEDs)
+    count = numLEDs - first;
+  if (count == 0)
+    return false;
+  if ((uint32_t)count * len + 2 > SEESAW_NEOPIXEL_BULK_BUF)
+    return false;
+
+  uint8_t buf[SEESAW_NEOPIXEL_BULK_BUF];
+  const uint16_t offset = first * len;
+  buf[0] = (uint8_t)(offset >> 8);
+  buf[1] = (uint8_t)(offset & 0xFF);
+  memcpy(&buf[2], &pixels[offset], (size_t)count * len);
+
+  return this->write(SEESAW_NEOPIXEL_BASE, SEESAW_NEOPIXEL_BUF, buf,
+                     (uint8_t)(count * len + 2));
+}

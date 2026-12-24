@@ -103,7 +103,10 @@ extern "C" {
 #define CFG_TUD_CDC_EP_BUFSIZE (TUD_OPT_HIGH_SPEED ? 512 : 64)
 
 // MIDI FIFO size of TX and RX
-#define CFG_TUD_MIDI_RX_BUFSIZE (TUD_OPT_HIGH_SPEED ? 512 : 64)
+// RX a 512 B en full-speed (antes 64 B): un frame SysEx de 132 B = 44
+// paquetes USB-MIDI de 4 B = 176 B entra COMPLETO en un solo llenado de la
+// FIFO (antes hacia falta 3 vueltas del bucle principal para drenarlo).
+#define CFG_TUD_MIDI_RX_BUFSIZE (TUD_OPT_HIGH_SPEED ? 1024 : 512)
 #define CFG_TUD_MIDI_TX_BUFSIZE (TUD_OPT_HIGH_SPEED ? 512 : 64)
 
 #ifdef __cplusplus

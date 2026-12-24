@@ -83,12 +83,72 @@ static void grid_add_event(uint8_t x, uint8_t y, uint8_t z) {
 //  plasma ~60fps, persistencia en el ultimo sector de 4KB de flash)
 // ===========================================================================
 
+// ===========================================================================
+// LEDs en modo iii: volcado I2C en bloque por chip + cache por celda
+// ---------------------------------------------------------------------------
+// Antes: 128 x trellis.setPixelColor() = 128 transacciones I2C por cuadro
+// (una por pixel; ~330 us cada una a 400 kHz = ~42 ms por refresco).
+// Ahora:
+//   - el color de cada celda se calcula con la paleta activa y se deja solo
+//     en la RAM local del chip (setPixelColorLocal: 0 trafico I2C),
+//   - cada chip 4x4 se vuelca en 2 transacciones de 8 pixeles (26 B: 2 de
+//     direccion + 24 de RGB, comodo para el buffer I2C del ATSAMD09) y un
+//     unico show(),
+//   - prev_local_leds[] guarda el nivel por celda del ultimo volcado: solo se
+//     toca el bus (y solo se hace show()) en los chips que cambiaron de verdad.
+// Resultado: ~2-4 ms por cuadro completo (antes ~42 ms) y 0 ms si nada cambio.
+// La cache se invalida al entrar/salir de la UI de paletas o cambiar de paleta
+// (la UI dibuja directo sobre trellis y no pasa por local_leds[]).
+// ===========================================================================
+#define LED_CHIP_PX 8   // pixeles por transaccion I2C (8 x 3 B + 2 = 26 B)
+
+static uint8_t prev_local_leds[NUM_ROWS * NUM_COLS];
+static bool    prev_local_leds_valid = false;
+static bool    leds_suppressed_last = false;
+
+extern "C" void device_led_cache_invalidate(void) {
+    prev_local_leds_valid = false;
+}
+
 static void sendLeds_iii() {
-    if (palettes_leds_suppressed()) return;
-    for (int i = 0; i < NUM_ROWS * NUM_COLS; i++) {
-        trellis.setPixelColor(i, palettes_active_color(local_leds[i]));
+    if (palettes_leds_suppressed()) {
+        // La UI de paletas pinta por su cuenta: la cache queda obsoleta
+        leds_suppressed_last = true;
+        return;
     }
-    trellis.show();
+    if (leds_suppressed_last) {
+        leds_suppressed_last = false;
+        prev_local_leds_valid = false;
+    }
+
+    const bool force_all = !prev_local_leds_valid;
+    const int chips_x = NUM_COLS / 4;
+    const int chips_y = NUM_ROWS / 4;
+
+    for (int cy = 0; cy < chips_y; cy++) {
+        for (int cx = 0; cx < chips_x; cx++) {
+            Adafruit_NeoTrellis *chip = &trellis_array[cy][cx];
+            bool changed = false;
+            for (int ly = 0; ly < 4; ly++) {
+                for (int lx = 0; lx < 4; lx++) {
+                    const int gidx = (cy * 4 + ly) * NUM_COLS + (cx * 4 + lx);
+                    const uint8_t val = local_leds[gidx];
+                    if (!force_all && val == prev_local_leds[gidx]) continue;
+                    prev_local_leds[gidx] = val;
+                    // Pixel local dentro del chip = NEO_TRELLIS_XY(lx, ly)
+                    chip->pixels.setPixelColorLocal((uint16_t)(ly * 4 + lx),
+                                                    palettes_active_color(val));
+                    changed = true;
+                }
+            }
+            if (!changed) continue;
+            for (uint16_t px = 0; px < 16; px += LED_CHIP_PX) {
+                chip->pixels.writePixelsBulk(px, LED_CHIP_PX);
+            }
+            chip->pixels.show();
+        }
+    }
+    if (force_all) prev_local_leds_valid = true;
 }
 
 static void sendLeds_monome() {

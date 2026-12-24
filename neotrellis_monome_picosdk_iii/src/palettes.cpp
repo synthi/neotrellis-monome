@@ -38,6 +38,11 @@
 
 extern Adafruit_MultiTrellis trellis;   // definido en device.cpp
 extern uint8_t mode;                    // definido en neotrellis_monome.cpp
+// Cache de LEDs de device.cpp (sendLeds_iii). La UI de paletas pinta directo
+// sobre trellis (trellis.setPixelColor/show), saltandose local_leds[], asi que
+// al entrar/salir de la UI o cambiar de paleta hay que invalidar la cache para
+// que el siguiente repintado vuelque los 128 pixeles.
+extern "C" void device_led_cache_invalidate(void);
 
 // ===========================================================================
 // PALETAS DE FÁBRICA (const, nunca se modifican: son la referencia para
@@ -387,6 +392,7 @@ static void start_palette_preview() {
     palette_ui_active = false;
     palette_preview_active = true;
     palette_preview_start = to_ms_since_boot(get_absolute_time());
+    device_led_cache_invalidate();
     for(int i=0; i<NUM_ROWS; i++){
         for(int j=0; j<NUM_COLS; j++){
             uint8_t val = j % 16;
@@ -478,6 +484,7 @@ bool palettes_process_key(uint8_t x, uint8_t y, uint8_t z) {
         if (z == 1) {
             plasma_preview_active = false;
             palette_ui_active = true;
+            device_led_cache_invalidate();
             if (current_page == PALETTE_PAGE_EDITOR) draw_editor_ui();
             else draw_palette_ui();
         }
@@ -513,6 +520,7 @@ bool palettes_process_key(uint8_t x, uint8_t y, uint8_t z) {
                     // Copiar la paleta editada al slot, seleccionarla y grabar
                     memcpy(active_palettes[slot], editor_buf, sizeof(editor_buf));
                     selected_palette = (uint8_t)slot;
+                    device_led_cache_invalidate();
                     palettes_schedule_save(0);  // grabar bloque completo YA
 
                     // Breve destello verde en esa fila, luego preview normal
@@ -533,6 +541,7 @@ bool palettes_process_key(uint8_t x, uint8_t y, uint8_t z) {
     // GESTO DE ENTRADA A LA UI: (13,7)+(14,7)+(15,7) simultáneas
     if (key_13_7 && key_14_7 && key_15_7 && !palette_ui_active && !palette_preview_active) {
         palette_ui_active = true;
+        device_led_cache_invalidate();
         if (current_page == PALETTE_PAGE_EDITOR) draw_editor_ui();
         else draw_palette_ui();
         return true;
@@ -557,6 +566,7 @@ bool palettes_process_key(uint8_t x, uint8_t y, uint8_t z) {
                 int chosen = y + (8 * current_page);
                 if (chosen < 25) {
                     selected_palette = (uint8_t)chosen;
+                    device_led_cache_invalidate();
 
                     if (key_0_7_held) {
                         // ENTRAR AL MODO PLASMA
@@ -600,6 +610,7 @@ palettes_task_event_t palettes_task(void) {
     // 2. Timeout del preview de 1 s -> repintar el grid del script/host
     if (palette_preview_active && now - palette_preview_start >= 1000) {
         palette_preview_active = false;
+        device_led_cache_invalidate();
         return (mode == 0) ? PALETTES_TASK_REPAINT_III : PALETTES_TASK_REPAINT_MONOME;
     }
 
