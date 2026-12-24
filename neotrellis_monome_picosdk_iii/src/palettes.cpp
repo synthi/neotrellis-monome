@@ -12,12 +12,18 @@
  *                  - tenue 60) con auto-repeat 400 ms / 50 ms que se detiene
  *                  al soltar la tecla
  *       Fila 8   : C1 PÁG (cambia de página, igual que en páginas 1-4) |
- *                  C2-C6 GUARDAR | C7-C11 RESTAURAR fábrica | C12-C16 CANCELAR
- *   - Guardar con selector visual de destino: al pulsar GUARDAR se salta a las
- *     páginas 1-4 con (C1,F1) verde parpadeante y la fila de la paleta activa
- *     en parpadeo suave; pulsar una fila de paleta copia el buffer a ese slot,
- *     lo selecciona, graba el bloque en flash (CRC32) y muestra un destello
- *     verde. C1 (filas 1-7) cancela; C1,F8 navega páginas.
+ *                  C2-C7 GUARDAR | C8-C12 RESTAURAR fábrica | C13-C16 CANCELAR
+ *   - Páginas 1-4: muestran las 25 paletas reales (active_palettes, cargadas
+ *     de flash si el CRC32 es válido). Tocar una fila la selecciona
+ *     (selected_palette) y graba la selección en flash tras 2 s.
+ *   - Guardar desde el editor: al pulsar GUARDAR se salta a las páginas 1-4
+ *     (save_target_mode) con (C1,F1) verde parpadeante y la fila de la paleta
+ *     activa en parpadeo suave; C1,F8 navega páginas y C1 (F1-F7) cancela.
+ *     Pulsar cualquier fila de paleta copia el buffer editado DIRECTAMENTE en
+ *     esa fila (active_palettes[slot]), la deja activa (selected_palette),
+ *     graba el bloque completo en flash (CRC32) al instante y confirma con un
+ *     doble parpadeo rojo (255,0,0) de ~120 ms por destello; al terminar la
+ *     fila queda pintada con el nuevo degradado y se sale de save_target_mode.
  *   - Todo el dibujado de la UI pasa por ui_px()/ui_flush(): sombra por celda
  *     y volcado por chip 4x4 con setPixelColorLocal() + writePixelsBulk()
  *     (1-2 transacciones I2C por chip que cambia; antes 1 por píxel).
@@ -207,10 +213,14 @@ static bool     editor_blink_on = true;
 static uint32_t last_blink_toggle = 0;
 
 // --- Flujo de guardado con selector de destino ---
-static bool     save_target_mode = false;       // eligiendo slot destino en páginas 1-4
-static bool     save_flash_active = false;      // destello verde de confirmación
+static bool     save_target_mode = false;       // eligiendo fila destino en páginas 1-4
+static bool     save_flash_active = false;      // confirmación: doble destello rojo
 static uint32_t save_flash_start = 0;
 static uint8_t  save_flash_row = 0;
+static int8_t   save_flash_phase = -1;          // 0 rojo, 1 negro, 2 rojo, 3 negro
+#define SAVE_BLINK_HALF_MS  120                          // medio período (on / off)
+#define SAVE_BLINK_COUNT    2                            // 2 destellos rojos
+#define SAVE_BLINK_TOTAL_MS (SAVE_BLINK_HALF_MS * 2 * SAVE_BLINK_COUNT)  // 480 ms
 
 // --- Auto-repeat de R+/-, G+/-, B+/- ---
 static int8_t   repeat_row = -1;                // fila 1..6 mantenida (-1 = ninguna)
@@ -405,9 +415,8 @@ static void draw_palette_ui() {
     }
     ui_px(0, 7, 0x444444);
 
-    // Fila de la paleta activa: en modo "elegir slot destino" parpadea suave
-    // (atenuada a la mitad) para indicar donde caera el guardado si se pulsa
-    // otra fila / cual esta actualmente activa.
+    // Fila de la paleta activa: en modo "elegir fila destino" parpadea suave
+    // (atenuada a la mitad) para indicar cual está activa ahora mismo.
     const bool blink_row = save_target_mode && ((int)selected_palette / 8 == (int)current_page);
     const int blink_y = (int)selected_palette % 8;
 
@@ -423,7 +432,7 @@ static void draw_palette_ui() {
         }
     }
 
-    // Indicador de "eligiendo slot destino" tras pulsar Guardar:
+    // Indicador de "eligiendo fila destino" tras pulsar Guardar:
     // (0,0) parpadea en verde (0,255,0) / apagado.
     if (save_target_mode) {
         ui_px(0, 0, editor_blink_on ? 0x00FF00 : 0x000000);
@@ -474,8 +483,8 @@ static void draw_editor_ui() {
     for (int x = 0; x < NUM_COLS; x++) {
         uint32_t color;
         if (x == 0)       color = 0x444444u;  // PAG (gris igual que paginas 1-4)
-        else if (x <= 5)  color = 0xFFFFFFu;  // GUARDAR (blanco)
-        else if (x <= 10) color = 0x2040FFu;  // RESTAURAR fabbrica (azul)
+        else if (x <= 6)  color = 0xFFFFFFu;  // GUARDAR (blanco)
+        else if (x <= 11) color = 0x2040FFu;  // RESTAURAR fábrica (azul)
         else              color = 0x800000u;  // CANCELAR (rojo tenue)
         ui_px(x, 7, color);
     }
@@ -572,27 +581,37 @@ static void handle_editor_key(uint8_t x, uint8_t y, uint8_t z) {
             // key_0_7_held a false para no dejar armado el plasma al volver.
             key_0_7_held = false;
             palette_next_page();
-        } else if (x <= 5) {
-            // GUARDAR (C2..C6, F8): salta a las paginas 1-4 a elegir el slot
-            // destino (indicador verde en (0,0) + parpadeo de la fila activa).
+        } else if (x <= 6) {
+            // GUARDAR (C2..C7, F8): salta a las paginas 1-4 a elegir la FILA
+            // que se sustituye (indicador verde en (0,0) + parpadeo de la
+            // fila de la paleta activa). C1 (F1-F7) cancela; C1,F8 navega.
             repeat_row = -1;
             save_target_mode = true;
             current_page = editor_return_page % PALETTE_PAGES_SELECT;
             draw_palette_ui();
-        } else if (x <= 10) {
-            // RESTAURAR (C7..C11, F8): valores de fabrica de la paleta activa
-            // (solo el buffer de edicion; se graba en flash al pulsar Guardar)
+        } else if (x <= 11) {
+            // RESTAURAR (C8..C12, F8): valores de fabrica de la paleta activa
+            // (solo el buffer de edicion; no se graba flash hasta guardar)
             memcpy(editor_buf, allpalettes[selected_palette], sizeof(editor_buf));
             draw_editor_ui();
         } else {
-            // CANCELAR (C12..C16, F8): descarta el buffer y vuelve a la pagina
-            // de seleccion desde la que se entro (puede quedar en 5: tambien
-            // se descarta al reentrar porque se recarga de la paleta activa)
+            // CANCELAR (C13..C16, F8): descarta el buffer y vuelve a la pagina
+            // de seleccion desde la que se entro, sin tocar flash.
             repeat_row = -1;
+            memcpy(editor_buf, active_palettes[selected_palette], sizeof(editor_buf));
             current_page = editor_return_page % PALETTE_PAGES_SELECT;
             draw_palette_ui();
         }
     }
+}
+
+// Confirmación de guardado: pinta la fila destino en rojo (255,0,0) o la
+// apaga (negro) durante el doble parpadeo. Usa la sombra + volcado en bloque,
+// así que solo se manda el chip 4x4 que cambia.
+static void draw_confirm_row(bool red) {
+    uint32_t color = red ? 0xFF0000u : 0x000000u;
+    for (int x = 0; x < NUM_COLS; x++) ui_px(x, (int)save_flash_row, color);
+    ui_flush();
 }
 
 bool palettes_process_key(uint8_t x, uint8_t y, uint8_t z) {
@@ -614,10 +633,10 @@ bool palettes_process_key(uint8_t x, uint8_t y, uint8_t z) {
         return true;
     }
 
-    // Durante el destello verde de confirmación, ignorar teclas
+    // Durante el doble destello rojo de confirmación, ignorar teclas
     if (save_flash_active) return true;
 
-    // --- MODO ELEGIR SLOT DESTINO (tras pulsar Guardar en el editor) ---
+    // --- MODO ELEGIR FILA DESTINO (tras pulsar Guardar en el editor) ---
     if (save_target_mode) {
         if (z == 1) {
             if (x == 0 && y < 7) {
@@ -630,22 +649,23 @@ bool palettes_process_key(uint8_t x, uint8_t y, uint8_t z) {
                 current_page = (current_page + 1) % PALETTE_PAGES_SELECT;
                 draw_palette_ui();
             } else if (x > 0) {
-                // Pulsar una fila de paleta = guardar aquí
+                // Pulsar una fila de paleta = guardar el buffer en esa fila
                 int slot = y + (8 * current_page);
                 if (slot < PALETTES_COUNT) {
-                    // Copiar la paleta editada al slot, seleccionarla y grabar
+                    // 1) Copiar el buffer editado a esa fila y dejarla activa
                     memcpy(active_palettes[slot], editor_buf, sizeof(editor_buf));
                     selected_palette = (uint8_t)slot;
-                    device_led_cache_invalidate();
-                    palettes_schedule_save(0);  // grabar bloque completo YA
 
-                    // Breve destello verde en esa fila, luego preview normal
+                    // 2) Grabar el bloque completo en flash (magic + CRC32) YA
+                    palettes_write_flash();
+
+                    // 3) Confirmación: doble parpadeo rojo (255,0,0) de la fila
                     save_target_mode = false;
                     save_flash_active = true;
                     save_flash_start = to_ms_since_boot(get_absolute_time());
                     save_flash_row = y;
-                    for (int i = 0; i < NUM_COLS; i++) ui_px(i, (int)y, 0x00FF00);
-                    ui_flush();
+                    save_flash_phase = 0;
+                    draw_confirm_row(true);
                 }
             }
         }
@@ -717,11 +737,22 @@ bool palettes_leds_suppressed(void) {
 palettes_task_event_t palettes_task(void) {
     uint32_t now = to_ms_since_boot(get_absolute_time());
 
-    // 1. Destello verde de confirmación de guardado (~400 ms) -> preview normal
-    if (save_flash_active && now - save_flash_start >= 400) {
-        save_flash_active = false;
-        start_palette_preview();
-        // tras el preview, check_palette_preview repinta el grid normal
+    // 1. Confirmación de guardado: doble destello rojo (255,0,0) de la fila
+    //    destino (120 ms encendida / 120 ms apagada, x2). Al terminar, la fila
+    //    queda pintada con el nuevo degradado en la vista de selección.
+    if (save_flash_active) {
+        uint32_t el = now - save_flash_start;
+        if (el >= SAVE_BLINK_TOTAL_MS) {
+            save_flash_active = false;
+            save_flash_phase = -1;
+            draw_palette_ui();
+        } else {
+            int8_t phase = (int8_t)(el / SAVE_BLINK_HALF_MS);
+            if (phase != save_flash_phase) {
+                save_flash_phase = phase;
+                draw_confirm_row((phase & 1) == 0);
+            }
+        }
     }
 
     // 2. Timeout del preview de 1 s -> repintar el grid del script/host

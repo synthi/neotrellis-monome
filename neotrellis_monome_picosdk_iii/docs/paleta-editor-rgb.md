@@ -13,18 +13,20 @@ Ese mismo gesto, ya en marcha, entra en la UI de paletas.
 
 ```
           C1..C7                       C8..C16
-F1     gamma (7 pasos de brillo)      paleta slot  0  (niveles 1..15)
-F2                                    paleta slot  1
+F1     gamma (7 pasos de brillo)      paleta  1  (niveles 1..15)
+F2                                    paleta  2
 ...                                   ...
-F8  (C1,F8) = CAMBIO DE PÁGINA        paleta slot  7
+F8  (C1,F8) = CAMBIO DE PÁGINA        paleta  8
 ```
 
 - **C1, F1–F7**: selecciona la fila de gamma dinámica (7 pasos).
 - **C1, F8**: cambia de página `1 → 2 → 3 → 4 → 5 → 1` (0x444444).
-- **C2..C16, F1–F8**: selecciona la paleta de esa fila (niveles 0..15, uno
-  por columna) → preview de 1 s + auto-guardado de la selección (2 s).
-  Si `(C1,F8)` está mantenido al pulsar una paleta → **plasma** (~60 fps
-  objetivo) hasta que se pulse cualquier tecla.
+- **C2..C16, F1–F8**: muestra las 25 paletas reales (`active_palettes`,
+  cargadas de flash si el CRC32 es válido o de `allpalettes` si no); tocar
+  una fila la selecciona (`selected_palette`) → preview de 1 s +
+  auto-guardado de la selección en flash a los 2 s. Si `(C1,F8)` está
+  mantenido al pulsar una paleta → **plasma** (~60 fps objetivo) hasta que
+  se pulse cualquier tecla.
 
 ## Página 5: Editor RGB
 
@@ -37,8 +39,8 @@ F4     [  G+  ] ×16  color (0,200,0)
 F5     [  G-  ] ×16  color (0, 60,0)
 F6     [  B+  ] ×16  color (0,0,200)
 F7     [  B-  ] ×16  color (0,0, 60)
-F8     [PÁG ] [GUARDAR x5 ] [RESTAURAR x5 ] [CANCELAR x5 ]
-          C1    C2..C6        C7..C11          C12..C16
+F8     [PÁG ] [GUARDAR x6 ] [RESTAURAR x5 ] [CANCELAR x4 ]
+          C1    C2..C7        C8..C12          C13..C16
 ```
 
 - **Fila 1**: cada columna es un nivel (C1 = nivel 0, C2..C16 = niveles
@@ -51,32 +53,30 @@ F8     [PÁG ] [GUARDAR x5 ] [RESTAURAR x5 ] [CANCELAR x5 ]
   inmediato al pulsar, luego **400 ms de espera y repetición cada 50 ms**
   mientras se mantiene; **se detiene al soltar** (se procesa `z == 0`) y al
   cambiar de página / guardar.
-- **Fila 8**:
-  - **C1 PÁG**: cicla `1 → 2 → 3 → 4 → 5 → 1` (igual que en las páginas
-    1–4: nunca se pisa). Al salir, el buffer temporal se descarta.
-  - **C2–C6 GUARDAR** (blanco): salta a las páginas 1–4 en modo «elegir
-    slot destino» (ver abajo).
-  - **C7–C11 RESTAURAR** (azul): recarga en el buffer los valores de
-    fábrica (`allpalettes`) de la paleta activa. No escribe flash hasta
+- **Fila 8** (4 botones, sin duplicados ni conceptos de «slot»):
+  - **C1 PÁG** (gris `0x444444`): cicla `1 → 2 → 3 → 4 → 5 → 1` (igual que en
+    las páginas 1–4: nunca se pisa). Limpia `repeat_row` y `key_0_7_held`.
+  - **C2–C7 GUARDAR** (blanco `0xFFFFFF`): activa `save_target_mode` y salta
+    a las páginas 1–4 para elegir la **fila** que se sustituye (ver abajo).
+  - **C8–C12 RESTAURAR** (azul `0x2040FF`): recarga en el buffer los valores
+    de fábrica (`allpalettes[selected_palette]`). No escribe flash hasta
     guardar.
-  - **C12–C16 CANCELAR** (rojo tenue): descarta el buffer y vuelve a la
-    página de selección desde la que se entró (`editor_return_page`,
-    capturada **antes** de cambiar a la página 5).
+  - **C13–C16 CANCELAR** (rojo tenue `0x800000`): descarta el buffer y vuelve
+    a la página de selección desde la que se entró (`editor_return_page`,
+    capturada **antes** de cambiar a la página 5), sin tocar flash.
 
-### Guardar (selector de destino)
+### Guardar (directamente sobre la fila elegida)
 
-Tras pulsar GUARDAR se muestran las páginas 1–4 con:
+Con `save_target_mode` activo se ven las páginas 1–4 con:
 
 - **(C1, F1)** parpadeando en verde (0,255,0) / apagado, y
 - la **fila de la paleta activa** en parpadeo suave (mitad de brillo).
 
-Controles en ese modo:
-
 | Tecla | Acción |
 |---|---|
 | C1, F1–F7 | Cancela y vuelve al editor (no toca nada) |
-| C1, F8 | Navega las páginas 1–4 (independiente del editor) |
-| C2..C16, F1–F8 | **Guarda aquí**: copia el buffer a ese slot (si < 25), lo selecciona, graba todo el bloque en flash (CRC32), destello verde de 400 ms en la fila y preview de 1 s |
+| C1, F8 | Navega libremente las páginas 1–4 (independiente del editor) |
+| C2..C16, F1–F8 | **Guarda en esa fila**: copia el buffer editado directamente en `active_palettes[slot]`, la deja activa (`selected_palette`), graba el bloque completo en flash (magic + CRC32) **al instante** y confirma con un **doble parpadeo rojo `(255,0,0)`** de la fila (120 ms rojo / 120 ms negro ×2, 480 ms en total). Al terminar, sale de `save_target_mode` y la fila queda pintada con el nuevo degradado en la vista de selección. |
 
 ## Persistencia
 
@@ -125,12 +125,37 @@ chip. Si en el futuro se quiere 1 sola transacción por chip habría que
 subir `SEESAW_NEOPIXEL_BULK_BUF` y `UI_CHIP_BULK_PX` y validarlo en
 hardware.
 
-## Arreglos de esta iteración
+## Cambios y arreglos
+
+### Iteración actual (guardado directo + doble parpadeo rojo)
+
+- **Sin «slots» en la Página 5**: se eliminó el concepto de slot dentro del
+  editor. Sus 4 botones de la fila 8 son PÁG (C1) / GUARDAR (C2–C7,
+  blanco) / RESTAURAR (C8–C12, azul) / CANCELAR (C13–C16, rojo tenue); no
+  hay botones duplicados ni gestos ocultos.
+- **Guardar = sustituir la fila pulsada**: al pulsar GUARDAR se salta a las
+  páginas 1–4 y cualquier fila que se toque (`C2..C16, F1–F8`) se
+  sustituye directamente: `memcpy(active_palettes[slot], editor_buf, …)`,
+  `selected_palette = slot`, `palettes_write_flash()` **inmediato** (sin
+  esperar al debounce de 2 s) y `save_target_mode = false`.
+- **Confirmación visual**: doble parpadeo **rojo `(255,0,0)`** de toda la
+  fila (fases de 120 ms: rojo / negro / rojo / negro, 480 ms en total,
+  `save_flash_phase` para no repintar dos veces la misma fase). Al acabar
+  se repinta la vista de selección y la fila queda con el nuevo degradado
+  (la sombra de `ui_flush()` envía solo el chip 4×4 que cambia).
+- **CANCELAR** recarga el buffer desde `active_palettes[selected_palette]`
+  (descarte explícito) y vuelve a `editor_return_page` sin tocar flash.
+- **PÁG** del editor limpia `repeat_row` y `key_0_7_held` (`palette_next_page()`).
+- Tests host: **134 comprobaciones, 0 fallos** (incluye: bordes C7/C8 y
+  C12/C13 del mapa, copia inmediata a `active_palettes[2]` + flash con
+  magic/CRC, las 4 fases del parpadeo rojo verificando los 16 px de la fila,
+  vuelcos limitados a los 4 chips de esa fila, y que al acabar la fila
+  queda con el degradado).
+
+### Iteración anterior (mapa sin solapes y dibujo en bloque)
 
 - **(C1, F8) libre en la Página 5**: antes GUARDAR ocupaba C1..C5 de la
-  fila 8, con lo que no se podía cambiar de página desde el editor. Ahora
-  la fila 8 es PÁG / GUARDAR / RESTAURAR / CANCELAR en C1 / C2–C6 /
-  C7–C11 / C12–C16.
+  fila 8, con lo que no se podía cambiar de página desde el editor.
 - **Gesto de 3 teclas eliminado de `save_target_mode`** (chocaba con los
   slots 7, 15 y 23, que son C14–C16 de la fila 8); para cancelar se usa
   C1 (filas 1–7).
