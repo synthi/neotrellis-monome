@@ -32,33 +32,42 @@ F8  (C1,F8) = CAMBIO DE PÁGINA        paleta  8
 
 ```
           C1     C2     C3     C4     C5     C6 ... C16
-F1     [ nv0 ] [ nv1 ] [ nv2 ] [ nv3 ] [ nv4 ]      [ nv15]   selector de nivel
-F2     [ R+m ] [  R+  ] ×15  individual (100,0,0)   C1 = maestro (130,40,40)
-F3     [ R-m ] [  R-  ] ×15  individual ( 26,0,0)   C1 = maestro ( 45,14,14)
-F4     [ G+m ] [  G+  ] ×15  individual (0,100,0)   C1 = maestro ( 40,130,40)
-F5     [ G-m ] [  G-  ] ×15  individual (0, 26,0)   C1 = maestro ( 14, 45,14)
-F6     [ B+m ] [  B+  ] ×15  individual (0,0,100)   C1 = maestro ( 40,40,130)
-F7     [ B-m ] [  B-  ] ×15  individual (0,0, 26)   C1 = maestro ( 14,14, 45)
+F1     [ nv0 ] [ nv1 ] [ nv2 ] [ nv3 ] [ nv4 ]      [ nv15]   muestra en vivo (motor de color)
+F2     [ R+m ] [ R+  ] [ R+  ] [ R+  ] [ R+  ] ...  [ R+  ]   C1 = maestro · C2..C16 = nivel de su columna
+F3     [ R-m ] [ R-  ] [ R-  ] [ R-  ] [ R-  ] ...  [ R-  ]
+F4     [ G+m ] [ G+  ] [ G+  ] [ G+  ] [ G+  ] ...  [ G+  ]
+F5     [ G-m ] [ G-  ] [ G-  ] [ G-  ] [ G-  ] ...  [ G-  ]
+F6     [ B+m ] [ B+  ] [ B+  ] [ B+  ] [ B+  ] ...  [ B+  ]
+F7     [ B-m ] [ B-  ] [ B-  ] [ B-  ] [ B-  ] ...  [ B-  ]
 F8     [PÁG ] [GUARDAR x6 ] [RESTAURAR x5 ] [CANCELAR x4 ]
           C1    C2..C7        C8..C12          C13..C16
 ```
 
-- **Fila 1**: cada columna es un nivel (C1 = nivel 0, C2..C16 = niveles
-  1..15). Muestra el color del **buffer de edición** (no el coloreado por
-  gamma). El nivel seleccionado parpadea suave (pleno / mitad). El
-  **nivel 0 es siempre apagado** (negro fijo) y **no es seleccionable**.
-- **Filas 2–7**: R+ / R− / G+ / G− / B+ / B− con dos zonas:
-  - **C2..C16 (individual)**: suma ±1 al canal del **nivel seleccionado** en
-    F1. Colores atenuados (`+` = 100, `−` = 26) para no deslumbrar y dejar
-    leer bien los colores reales de los 15 niveles en la fila 1.
-  - **C1 (maestro)**: aplica ±1 al canal en **todos los niveles 1..15 de la
-    paleta a la vez** (clamp 0..255 en cada nivel; el nivel 0 nunca se toca).
-    Mismo canal con un matiz blanco para distinguirla de un vistazo: `+` en
-    (130,40,40) / (40,130,40) / (40,40,130) y `−` en (45,14,14) / (14,45,14)
-    / (14,14,45).
-  - Auto-repeat en ambas zonas: paso inmediato al pulsar, luego **400 ms de
-    espera y repetición cada 50 ms** mientras se mantiene; **se detiene al
-    soltar** (se procesa `z == 0`) y al cambiar de página / guardar.
+- **Fila 1 (F1) = muestra en vivo, NO un selector**: cada columna es un
+  nivel (`C1` = nivel 0, `C2..C16` = niveles `1..15`) y se pinta el **buffer
+  de edición** a través del **mismo motor V7** (brillo/gamma activo,
+  `get_color_for_rgb`) que usan las páginas 1–4 → el degradado que ves
+  mientras editas es **idéntico** al color real que tendrá la paleta al
+  salir, y nunca supera el presupuesto de brillo (`BRIGHTNESS`). Pulsar F1
+  no hace nada.
+- **Filas 2–7 (F2..F7): edición DIRECTA por columna** (estilo FREEPOET-GRID):
+  - **`C2..C16` (`x = 1..15`)**: `±1` al canal del **nivel de esa misma
+    columna** (`lv = x`). Es decir, la tecla que está justo debajo del nivel
+    que quieres tocar. Colores base `+` = (100,0,0)/(0,100,0)/(0,0,100) y
+    `−` = (26,0,0)/(0,26,0)/(0,0,26).
+  - **`C1` (`x = 0`) = control MAESTRO**: `±1` al canal en **todos los
+    niveles 1..15 a la vez** (clamp 0..255 en cada nivel; el nivel 0 nunca se
+    toca). Mismo canal con matiz blanco para distinguirlo: `+`
+    (130,40,40)/(40,130,40)/(40,40,130) y `−` (45,14,14)/(14,45,14)/(14,14,45).
+  - **Todos los botones y la barra de F8** se escalan por el brillo activo
+    (`current_brightness_row`, mismo `row_scale` del motor) con un **suelo
+    legible de 0.35** (`ui_brightness_rgb`), así toda la Página 5 respeta el
+    presupuesto de brillo del hardware sin quedarse ilegible en los pasos
+    bajos de gamma.
+  - **Auto-repeat** en ambas zonas: paso inmediato al pulsar, luego **400 ms
+    de espera y repetición cada 50 ms** mientras se mantiene; **se detiene
+    al soltar** (se procesa `z == 0`) y al cambiar de página / guardar.
+    `repeat_col` guarda la columna pulsada para repetir en la zona correcta.
 - **Fila 8** (4 botones, sin duplicados ni conceptos de «slot»):
   - **C1 PÁG** (gris `0x444444`): cicla `1 → 2 → 3 → 4 → 5 → 1` (igual que en
     las páginas 1–4: nunca se pisa). Limpia `repeat_row` y `key_0_7_held`.
@@ -133,7 +142,38 @@ hardware.
 
 ## Cambios y arreglos
 
-### Iteración actual (control maestro C1 + brillos atenuados)
+### Iteración actual (edición directa por columna + gamma/brillo en la Página 5)
+
+- **Sin selector de nivel ni parpadeo en F1**: la fila 1 pasa a ser una
+  **muestra en vivo** de los 15 niveles (columna = nivel). Se eliminó
+  `editor_level`, `editor_level_shown()` y el parpadeo a 250 ms de esa fila
+  (el tick de parpadeo queda solo para el indicador verde del modo
+  "elegir fila destino"); en reposo el editor ya no genera tráfico I²C.
+- **Edición directa por columna**: `editor_apply_step(row, col)` con
+  `col == 0` → maestro (todos los niveles 1..15) y `col = 1..15` → nivel de
+  esa misma columna. Mantener pulsada la tecla repite en la misma zona
+  (`repeat_col`).
+- **Fila 1 con el motor de color completo**: `get_color_for_level()` se
+  refactorizó en `get_color_for_rgb(r,g,b,val)` y `editor_level_color()`
+  usa el mismo motor con `editor_buf`, así el degradado del editor es
+  **idéntico** al que se verá en las páginas 1–4 tras guardar (mismo gamma
+  `current_brightness_row`, mismo `BRIGHTNESS`, mismo suelo
+  anti-cuantización) y nunca excede el presupuesto de brillo.
+- **Botones y barra escalados por brillo**: `ui_brightness_rgb()` aplica el
+  `row_scale` activo con **suelo 0.35** a todas las teclas de F2..F8
+  (maestro, individuales, GUARDAR/RESTAURAR/CANCELAR/PÁG). Con la fila de
+  gamma por defecto (2) el factor es 0,75; en la fila 6 (0,25) actúa el
+  suelo. En la fila 0 el factor es 1,0 (colores base).
+- Nota de cuantización: un solo paso de `±1` en un canal puede no cambiar
+  el color mostrado (el motor reproyecta hacia el canal máximo), algo normal
+  y esperado; varios pasos sí se ven.
+- Tests host: **176 comprobaciones, 0 fallos** (secciones nuevas: edición
+  directa C6,F2 → nivel 5 y C16,F4 → nivel 15; maestro C1 en los 15;
+  replicas exactas del motor para F1 en 3 filas de gamma; botones/barra
+  escalados con gamma 4 / 6 (suelo) / 0 (base); 48 bytes crudos en flash ==
+  modelo; F1 no consume teclas ni genera I²C).
+
+### Iteración anterior (control maestro C1 + brillos atenuados)
 
 - **C1 (columnas 1, filas 2–7) = control maestro**: aplica el ±1 del canal
   a **todos los niveles 1..15** de la paleta activa (clamp 0..255 por nivel,

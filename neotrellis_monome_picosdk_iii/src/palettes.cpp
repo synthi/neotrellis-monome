@@ -6,12 +6,18 @@
  * con idéntico comportamiento para las 4 páginas de selección, más:
  *
  *   - Página 5: Editor RGB en tiempo real (inspirado en FREEPOET-GRID)
- *       Fila 1   : selector de nivel (C1 = nivel 0 apagado y no seleccionable,
- *                  C2..C16 = niveles 1..15); el nivel elegido parpadea suave
- *       Filas 2-7: C1 = control MAESTRO del canal sobre los 15 niveles de la
- *                  paleta (matiz blanco); C2..C16 = +/- del nivel elegido.
- *                  + / - atenuados (100 / 26) y auto-repeat 400 ms / 50 ms
- *                  que se detiene al soltar la tecla
+ *       Fila 1   : muestra en vivo los 15 niveles (columna = nivel; C1 = nivel
+ *                  0 fijo apagado). No es un selector: se pinta a través del
+ *                  motor de color completo con el brillo/gamma activo, así que
+ *                  es idéntico al color real que tendrá la paleta al salir.
+ *       Filas 2-7: edición DIRECTA por columna (como FREEPOET-GRID):
+ *                  - C2..C16 (x = 1..15): +/- del nivel de ESA misma columna
+ *                  - C1 (x = 0): control MAESTRO del canal sobre los 15 niveles
+ *                    a la vez (matiz blanco para distinguirlo)
+ *                  + / - atenuados (100 / 26), auto-repeat 400 ms / 50 ms que
+ *                  se detiene al soltar la tecla. Botones y barra escalados
+ *                  con el brillo activo (current_brightness_row, suelo 0.35)
+ *                  para respetar el presupuesto de brillo del hardware.
  *       Fila 8   : C1 PÁG (cambia de página, igual que en páginas 1-4) |
  *                  C2-C7 GUARDAR | C8-C12 RESTAURAR fábrica | C13-C16 CANCELAR
  *   - Páginas 1-4: muestran las 25 paletas reales (active_palettes, cargadas
@@ -208,9 +214,8 @@ static uint32_t last_plasma_update = 0;
 
 // --- Editor RGB (Página 5) ---
 static uint8_t  editor_buf[3][PALETTE_LEVELS];  // buffer temporal de edición
-static uint8_t  editor_level = 1;               // nivel seleccionado a editar
 static uint8_t  editor_return_page = 0;         // página de selección de la que se vino
-static bool     editor_blink_on = true;
+static bool     editor_blink_on = true;         // parpadeo del modo "elegir fila destino"
 static uint32_t last_blink_toggle = 0;
 
 // --- Flujo de guardado con selector de destino ---
@@ -226,7 +231,6 @@ static int8_t   save_flash_phase = -1;          // 0 rojo, 1 negro, 2 rojo, 3 ne
 // --- Auto-repeat de R+/-, G+/-, B+/- ---
 static int8_t   repeat_row = -1;                // fila 1..6 mantenida (-1 = ninguna)
 static int8_t   repeat_col = -1;                // columna mantenida (0 = C1 maestro)
-static bool     repeat_master = false;          // true si la tecla mantenida es C1
 static uint32_t repeat_press_start = 0;
 static uint32_t repeat_last_step = 0;
 #define REPEAT_DELAY_MS 400
@@ -249,15 +253,16 @@ static void set_dynamic_gamma(uint8_t row) {
 
 void palettes_set_dynamic_gamma(uint8_t row) { set_dynamic_gamma(row); }
 
-static void get_color_for_level(uint8_t pal_idx, uint8_t val, uint32_t *r_out, uint32_t *g_out, uint32_t *b_out) {
+// Motor de color V7 aplicado a un color crudo (R,G,B originales) y un nivel:
+// lo usan tanto las paletas activas (get_color_for_level) como el buffer de
+// edición de la Página 5 (editor_level_color) -> así la fila 1 del editor se ve
+// EXACTAMENTE igual que el color real de la paleta en las páginas 1-4.
+static void get_color_for_rgb(uint32_t r_orig, uint32_t g_orig, uint32_t b_orig,
+                              uint8_t val, uint32_t *r_out, uint32_t *g_out, uint32_t *b_out) {
     if (val == 0) {
         *r_out = 0; *g_out = 0; *b_out = 0;
         return;
     }
-
-    uint32_t r_orig = active_palettes[pal_idx][0][val];
-    uint32_t g_orig = active_palettes[pal_idx][1][val];
-    uint32_t b_orig = active_palettes[pal_idx][2][val];
 
     uint32_t max_orig = r_orig;
     if (g_orig > max_orig) max_orig = g_orig;
@@ -291,6 +296,28 @@ static void get_color_for_level(uint8_t pal_idx, uint8_t val, uint32_t *r_out, u
     *r_out = (uint32_t)( ((float)r_orig * target) / (float)max_orig + 0.5f );
     *g_out = (uint32_t)( ((float)g_orig * target) / (float)max_orig + 0.5f );
     *b_out = (uint32_t)( ((float)b_orig * target) / (float)max_orig + 0.5f );
+}
+
+static void get_color_for_level(uint8_t pal_idx, uint8_t val,
+                               uint32_t *r_out, uint32_t *g_out, uint32_t *b_out) {
+    get_color_for_rgb((uint32_t)active_palettes[pal_idx][0][val],
+                      (uint32_t)active_palettes[pal_idx][1][val],
+                      (uint32_t)active_palettes[pal_idx][2][val],
+                      val, r_out, g_out, b_out);
+}
+
+// Escala un color de la UI (botones RGB y barra de la página 5) por el mismo
+// row_scale del motor (current_brightness_row) con un SUELO legible (0.35) para
+// que en los pasos más bajos de gamma no se apaguen del todo. Respeta así el
+// presupuesto de brillo configurado en C1,F1-F7.
+#define UI_BRIGHT_FLOOR 0.35f
+static uint32_t ui_brightness_rgb(uint32_t rgb) {
+    float s = (8.0f - (float)current_brightness_row) / 8.0f;
+    if (s < UI_BRIGHT_FLOOR) s = UI_BRIGHT_FLOOR;
+    uint32_t r = (uint32_t)((float)((rgb >> 16) & 0xFFu) * s + 0.5f);
+    uint32_t g = (uint32_t)((float)((rgb >>  8) & 0xFFu) * s + 0.5f);
+    uint32_t b = (uint32_t)((float)( rgb        & 0xFFu) * s + 0.5f);
+    return (r << 16) | (g << 8) | b;
 }
 
 uint32_t palettes_level_color(uint8_t pal_idx, uint8_t val) {
@@ -443,38 +470,36 @@ static void draw_palette_ui() {
     ui_flush();
 }
 
+// Color del nivel en edición tal como se verá al salir del editor: pasa por el
+// MISMO motor V7 (brillo/gamma activos) que las páginas 1-4.
 static uint32_t editor_level_color(uint8_t level) {
-    return ((uint32_t)editor_buf[0][level] << 16) |
-           ((uint32_t)editor_buf[1][level] << 8) |
-           (uint32_t)editor_buf[2][level];
-}
-
-// Color visible del nivel en edicion (color pleno / atenuado a la mitad segun
-// el parpadeo suave del selector de nivel).
-static uint32_t editor_level_shown(void) {
-    uint32_t c = editor_level_color(editor_level);
-    return editor_blink_on ? c : ui_dim_half(c);
+    if (level == 0 || level >= PALETTE_LEVELS) return 0;  // nivel 0 siempre apagado
+    uint32_t r, g, b;
+    get_color_for_rgb((uint32_t)editor_buf[0][level],
+                      (uint32_t)editor_buf[1][level],
+                      (uint32_t)editor_buf[2][level],
+                      level, &r, &g, &b);
+    return (r << 16) | (g << 8) | b;
 }
 
 static void draw_editor_ui() {
-    // Fila 0: niveles 0..15 del buffer de edicion en vivo (columna = nivel).
-    // El nivel 0 es siempre apagado (negro fijo) y no es seleccionable.
-    // El nivel seleccionado parpadea suavemente (pleno / atenuado a la mitad).
+    // Fila 0 (F1): muestra en vivo los 15 niveles (columna = nivel).
+    // No es un selector: pulsarla no hace nada. C1 = nivel 0 (negro fijo).
+    // Cada nivel se pinta con el motor de color completo (brillo/gamma activo),
+    // así que el degradado es idéntico al que tendrá la paleta al guardar.
     for (int x = 0; x < NUM_COLS; x++) {
         uint32_t color = 0;
-        if (x >= 1 && x < PALETTE_LEVELS) {
-            color = editor_level_color((uint8_t)x);
-            if ((uint8_t)x == editor_level && !editor_blink_on) color = ui_dim_half(color);
-        }
+        if (x >= 1 && x < PALETTE_LEVELS) color = editor_level_color((uint8_t)x);
         ui_px(x, 0, color);
     }
 
-    // Filas 1-6: R+ / R- / G+ / G- / B+ / B-
-    //   C2..C16: ajuste del NIVEL seleccionado en F1 (+ = 100, - = 26)
-    //   C1     : control MAESTRO de toda la paleta (+/- en los 15 niveles),
-    //            mismo canal con un matiz blanco para distinguirlo a simple vista
-    // Colores atenuados a proposito para no deslumbrar y dejar leer bien los
-    // colores reales de los niveles en la fila 1.
+    // Filas 1-6 (F2..F7): R+ / R- / G+ / G- / B+ / B-
+    //   C2..C16 (x = 1..15): +/- DIRECTO del nivel de esa misma columna
+    //                        (+ = 100, - = 26)
+    //   C1 (x = 0)          : control MAESTRO del canal sobre TODOS los niveles
+    //                        1..15 (matiz blanco para distinguirlo a simple vista)
+    // Todo se escala con el brillo activo (ui_brightness_rgb, suelo legible)
+    // para respetar el presupuesto de brillo y no deslumbrar.
     static const uint32_t row_colors[6] = {
         0x640000u, 0x1A0000u,   // R+ (100,0,0) / R- (26,0,0)
         0x006400u, 0x001A00u,   // G+ / G-
@@ -487,10 +512,10 @@ static void draw_editor_ui() {
     };
     for (int y = 1; y <= 6; y++) {
         for (int x = 0; x < NUM_COLS; x++)
-            ui_px(x, y, (x == 0) ? master_colors[y - 1] : row_colors[y - 1]);
+            ui_px(x, y, ui_brightness_rgb((x == 0) ? master_colors[y - 1] : row_colors[y - 1]));
     }
 
-    // Fila 7 (fila 8): C1 PAG | C2-C6 GUARDAR | C7-C11 RESTAURAR | C12-C16 CANCELAR
+    // Fila 7 (F8): C1 PAG | C2-C7 GUARDAR | C8-C12 RESTAURAR | C13-C16 CANCELAR
     // (C1 es el cambio de pagina en TODAS las paginas: nunca se pisa)
     for (int x = 0; x < NUM_COLS; x++) {
         uint32_t color;
@@ -498,7 +523,7 @@ static void draw_editor_ui() {
         else if (x <= 6)  color = 0xFFFFFFu;  // GUARDAR (blanco)
         else if (x <= 11) color = 0x2040FFu;  // RESTAURAR fábrica (azul)
         else              color = 0x800000u;  // CANCELAR (rojo tenue)
-        ui_px(x, 7, color);
+        ui_px(x, 7, ui_brightness_rgb(color));
     }
     ui_flush();
 }
@@ -522,7 +547,6 @@ static void start_palette_preview() {
 static void editor_enter(uint8_t return_page) {
     // Buffer temporal inicializado desde la paleta activa
     memcpy(editor_buf, active_palettes[selected_palette], sizeof(editor_buf));
-    if (editor_level == 0 || editor_level >= PALETTE_LEVELS) editor_level = 1;
     editor_return_page = return_page;
     repeat_row = -1;
     draw_editor_ui();
@@ -533,13 +557,13 @@ static void editor_enter(uint8_t return_page) {
 // ===========================================================================
 
 // Aplica un paso (+/-1) del canal correspondiente a la fila:
-//   master == false -> solo el nivel seleccionado (C2..C16)
-//   master == true  -> TODOS los niveles 1..15 de la paleta (C1), con clamp
-//                      individual 0..255 en cada nivel (el nivel 0 no se toca)
-static void editor_apply_step(uint8_t row, bool master) {
+//   col == 0  -> control MAESTRO (C1): TODOS los niveles 1..15, clamp 0..255
+//   col 1..15 -> edición DIRECTA del nivel de esa misma columna (lv = col)
+// El nivel 0 nunca se toca (siempre apagado).
+static void editor_apply_step(uint8_t row, uint8_t col) {
     int ch  = (row - 1) / 2;
     int dir = ((row - 1) % 2 == 0) ? 1 : -1;
-    if (master) {
+    if (col == 0) {
         for (int lv = 1; lv < PALETTE_LEVELS; lv++) {
             int v = (int)editor_buf[ch][lv] + dir;
             if (v < 0) v = 0;
@@ -547,10 +571,12 @@ static void editor_apply_step(uint8_t row, bool master) {
             editor_buf[ch][lv] = (uint8_t)v;
         }
     } else {
-        int v = (int)editor_buf[ch][editor_level] + dir;
+        int lv = (int)col;
+        if (lv >= PALETTE_LEVELS) lv = PALETTE_LEVELS - 1;
+        int v = (int)editor_buf[ch][lv] + dir;
         if (v < 0) v = 0;
         if (v > 255) v = 255;
-        editor_buf[ch][editor_level] = (uint8_t)v;
+        editor_buf[ch][lv] = (uint8_t)v;
     }
     draw_editor_ui();
 }
@@ -573,34 +599,28 @@ static void palette_next_page(void) {
 static void handle_editor_key(uint8_t x, uint8_t y, uint8_t z) {
     if (z == 0) {
         // Soltar el control con auto-repeat: parar la repeticion
-        if ((int8_t)y == repeat_row && ((int8_t)x == repeat_col || repeat_col < 0))
-            repeat_row = -1;
+        if ((int8_t)y == repeat_row && (int8_t)x == repeat_col) repeat_row = -1;
         return;
     }
 
     if (y == 0) {
-        // Fila 0: selector de nivel. C1 = nivel 0 (siempre apagado, no
-        // seleccionable); C2..C16 = niveles 1..15.
-        if (x >= 1 && x < PALETTE_LEVELS) {
-            editor_level = x;
-            draw_editor_ui();
-        }
+        // Fila 0 (F1): muestra en vivo de los 15 niveles. No es un selector:
+        // pulsarla no hace nada (se edita directamente en las columnas).
         return;
     }
 
     if (y >= 1 && y <= 6) {
-        // Filas 1-6: R+ / R- / G+ / G- / B+ / B-
-        //   C1 (x == 0)     : control MAESTRO (todos los niveles 1..15)
-        //   C2..C16 (x > 0) : solo el nivel seleccionado en F1
+        // Filas 1-6 (F2..F7): R+ / R- / G+ / G- / B+ / B-
+        //   C1 (x == 0)      : control MAESTRO (todos los niveles 1..15)
+        //   C2..C16 (x > 0)  : edición DIRECTA del nivel de ESA columna (lv = x)
         // Paso inmediato + auto-repeat al mantener (400 ms / 50 ms en task).
         // El repeat se para al soltar (z == 0) o al cambiar de pagina.
         repeat_row = (int8_t)y;
         repeat_col = (int8_t)x;
-        repeat_master = (x == 0);
         uint32_t now = to_ms_since_boot(get_absolute_time());
         repeat_press_start = now;
         repeat_last_step = now;
-        editor_apply_step(y, repeat_master);
+        editor_apply_step(y, x);
         return;
     }
 
@@ -792,7 +812,7 @@ palettes_task_event_t palettes_task(void) {
         return (mode == 0) ? PALETTES_TASK_REPAINT_III : PALETTES_TASK_REPAINT_MONOME;
     }
 
-    // 3. Parpadeos (indicador verde de destino / nivel del editor)
+    // 3. Parpadeos (indicador verde de destino / fila de la paleta activa)
     if (now - last_blink_toggle >= 250) {
         last_blink_toggle = now;
         editor_blink_on = !editor_blink_on;
@@ -800,20 +820,18 @@ palettes_task_event_t palettes_task(void) {
             // (0,0) en verde (0,255,0) / apagado + fila de la paleta activa en
             // parpadeo suave (draw_palette_ui solo reenvia lo que cambia)
             draw_palette_ui();
-        } else if (palette_ui_active && current_page == PALETTE_PAGE_EDITOR) {
-            // Nivel en edición: parpadeo sutil (color pleno / color atenuado)
-            ui_px((int)editor_level, 0, editor_level_shown());
-            ui_flush();
         }
     }
 
     // 4. AUTO-REPEAT de R+/-, G+/-, B+/-: retardo 400 ms, luego cada 50 ms
+    //    (en C1 = maestro de los 15 niveles; en C2..C16 = nivel de esa columna)
     if (repeat_row >= 1 && repeat_row <= 6 &&
         palette_ui_active && current_page == PALETTE_PAGE_EDITOR && !save_target_mode) {
         if (now - repeat_press_start >= REPEAT_DELAY_MS &&
             now - repeat_last_step  >= REPEAT_RATE_MS) {
             repeat_last_step = now;
-            editor_apply_step((uint8_t)repeat_row, repeat_master);
+            editor_apply_step((uint8_t)repeat_row,
+                              (uint8_t)((repeat_col < 0) ? 0 : repeat_col));
         }
     }
 
