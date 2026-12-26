@@ -107,6 +107,14 @@ public:
       setPixelColor(uint16_t n, uint8_t r, uint8_t g, uint8_t b, uint8_t w),
       setPixelColor(uint16_t n, uint32_t c), setBrightness(uint8_t), clear(),
       updateLength(uint16_t n), updateType(neoPixelType t);
+  // --- Bulk LED writes (opt-in; the classic setPixelColor() is untouched) ---
+  // setPixelColorLocal(): updates the local RAM buffer ONLY (no I2C traffic).
+  // writePixelsBulk(): pushes `count` consecutive pixels to the seesaw in ONE
+  //   I2C transaction (2 offset bytes + 3 bytes per RGB pixel). Returns false
+  //   if the request does not fit in the internal transfer buffer.
+  void setPixelColorLocal(uint16_t n, uint8_t r, uint8_t g, uint8_t b);
+  void setPixelColorLocal(uint16_t n, uint32_t c);
+  bool writePixelsBulk(uint16_t first, uint16_t count);
   uint8_t *getPixels(void) const, getBrightness(void) const;
   int8_t getPin(void) { return pin; };
   uint16_t numPixels(void) const;

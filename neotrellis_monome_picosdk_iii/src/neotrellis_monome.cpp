@@ -35,6 +35,10 @@ uint8_t mode = 0;
 // Defined in device.cpp — blocking monome protocol loop
 extern "C" void device_monome_loop();
 
+// Defined in device.cpp — true si se mantuvo la tecla de la esquina derecha
+// al encender (gesto de rescate): saltar init.lua y entrar limpio al REPL.
+extern "C" bool device_skip_script(void);
+
 // Core 1: lockout victim for safe flash operations from core 0.
 // lfs_erase/lfs_prog in fs.c call multicore_lockout_start_blocking(),
 // which requires the other core to have registered a lockout handler.
@@ -68,8 +72,6 @@ int main() {
     // and reads/writes the mode byte.
     flash_init();
 
-    bool run_script = true;
-
     SetupBoard();
     device_init(); // NeoTrellis hardware init and mode_check();
  
@@ -93,7 +95,9 @@ int main() {
 
     if (mode == 0) {
         gpio_put(LED_PIN2, 1);  // light LED2  when in iii mode
-        iii_loop(run_script); // never returns; calls device_task() internally
+        // Gesto de rescate: si se mantuvo la esquina derecha al encender,
+        // arrancar sin correr init.lua (REPL limpio ante un script defectuoso)
+        iii_loop(!device_skip_script()); // never returns; calls device_task() internally
     } else {
         gpio_put(LED_PIN, 1);   // light LED1  when in monome mode
         device_monome_loop(); // never returns
